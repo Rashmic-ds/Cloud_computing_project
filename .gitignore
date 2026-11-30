@@ -1,0 +1,10 @@
+# Ignore generated / dependency directories
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+# Keep source directories
+!backend/
+!frontend/
+# Keep this .gitignore
+!.gitignore
+
