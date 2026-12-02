@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Dataset raw & extracted & local portable MySQL (too large for git)
+data/raw/*.zip
+data/extracted/
+processed/*.csv
+processed/*.parquet
+mysql_portable/
+*.log
