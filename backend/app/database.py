@@ -10,7 +10,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List
 
-DB_PATH = Path(os.environ.get("CLOUD_MONITOR_DB_PATH", Path(__file__).resolve().parent.parent / "cloud_monitor.db"))
+_default_db = (
+    "/tmp/cloud_monitor.db"
+    if os.environ.get("VERCEL")
+    else str(Path(__file__).resolve().parent.parent / "cloud_monitor.db")
+)
+DB_PATH = Path(os.environ.get("CLOUD_MONITOR_DB_PATH", _default_db))
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "cpu_threshold": 80.0,

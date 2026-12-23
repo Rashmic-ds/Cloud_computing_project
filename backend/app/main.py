@@ -4,6 +4,7 @@ import asyncio
 import csv
 import io
 import json
+import os
 import random
 import sqlite3
 from contextlib import asynccontextmanager
@@ -138,6 +139,9 @@ _stop_event = None
 async def lifespan(_app: FastAPI):
     global _bg_task, _stop_event
     init_db()
+    if os.environ.get("VERCEL"):
+        yield
+        return
     _stop_event = asyncio.Event()
     _bg_task = asyncio.create_task(_background_monitor_loop(_stop_event))
     try:
