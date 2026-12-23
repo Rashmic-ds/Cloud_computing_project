@@ -7,6 +7,7 @@ from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 
+from backend.config import Config
 from backend.db import db_cursor
 
 
@@ -30,6 +31,12 @@ def _safe_float(val, default: float = 0.0) -> float:
 
 def run_anomaly_detection() -> int:
     """Detect multivariate anomalies across VM hourly telemetry using Isolation Forest."""
+    if Config.DB_BACKEND == "sqlite":
+        with db_cursor() as (cur, _conn):
+            cur.execute("SELECT COUNT(*) AS cnt FROM ml_anomalies")
+            row = cur.fetchone()
+            return int(row["cnt"]) if row else 0
+
     with db_cursor() as (cur, _conn):
         cur.execute(
             """

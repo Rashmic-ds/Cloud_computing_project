@@ -7,7 +7,7 @@ import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
-from backend.db import db_cursor
+from backend.db import db_cursor, fetch_vm_hourly_rows
 from backend.ml_engine import HEALTH_METHODOLOGY, _build_lag_features, run_full_intelligence_pipeline
 
 intelligence_bp = Blueprint("intelligence", __name__, url_prefix="/api/intelligence")
@@ -178,23 +178,14 @@ def api_vm_forecast(vm_code: str):
         if not vm:
             return jsonify({"error": f"VM '{vm_code}' not found"}), 404
 
-        cur.execute(
-            """
-            SELECT bucket_utc, avg_cpu_pct, avg_mem_pct
-            FROM vm_telemetry_hourly
-            WHERE vm_id = %s
-            ORDER BY bucket_utc ASC
-            """,
-            (vm["vm_id"],),
-        )
-        rows = cur.fetchall()
+        rows = fetch_vm_hourly_rows(vm["vm_id"])
 
     if len(rows) < 60:
         return jsonify({"error": "Insufficient hourly history for ML forecasting (requires >= 60 hours)."}), 400
 
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows)[["bucket_utc", "avg_cpu_pct", "avg_mem_pct"]]
     df["bucket_utc"] = pd.to_datetime(df["bucket_utc"])
-    df = df.set_index("bucket_utc").resample("h").mean().interpolate(method="linear").reset_index()
+    df = df.set_index("bucket_utc").resample("h").mean(numeric_only=True).interpolate(method="linear").reset_index()
 
     feature_cols = [
         "hour", "dow", "sin_hour", "cos_hour",

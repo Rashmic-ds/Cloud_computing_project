@@ -1,5 +1,19 @@
 """Flask REST API Application Entry Point for Cloud Resource Monitoring Dashboard."""
 
+import sys
+import types
+from pathlib import Path
+
+_here = Path(__file__).resolve().parent
+try:
+    import backend.config  # noqa: F401
+except ModuleNotFoundError:
+    if str(_here) not in sys.path:
+        sys.path.insert(0, str(_here))
+    _pkg = types.ModuleType("backend")
+    _pkg.__path__ = [str(_here)]
+    sys.modules["backend"] = _pkg
+
 from flask import Flask, jsonify
 from flask_cors import CORS
 

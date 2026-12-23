@@ -1,7 +1,8 @@
 """Core monitoring API routes: overview, CPU, memory, storage, network, and VMs."""
 
 from flask import Blueprint, jsonify, request
-from backend.db import db_cursor
+from backend.config import Config
+from backend.db import db_cursor, fetch_vm_hourly_rows
 from backend.host_collector import persist_host_collection
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api")
@@ -617,7 +618,7 @@ def api_vm_detail(vm_code: str):
 
         vm_id = vm["vm_id"]
 
-        if resolution == "raw":
+        if resolution == "raw" and Config.DB_BACKEND != "sqlite":
             clauses = ["vm_id = %s"]
             params = [vm_id]
             if start:
@@ -645,27 +646,7 @@ def api_vm_detail(vm_code: str):
             )
             series = list(reversed(cur.fetchall()))
         else:
-            clauses = ["vm_id = %s"]
-            params = [vm_id]
-            if start:
-                clauses.append("bucket_utc >= %s")
-                params.append(start)
-            if end:
-                clauses.append("bucket_utc <= %s")
-                params.append(f"{end} 23:59:59" if len(end) == 10 else end)
-            cur.execute(
-                f"""
-                SELECT DATE_FORMAT(bucket_utc, '%%Y-%%m-%%d %%H:00:00') AS bucket,
-                       avg_cpu_pct, max_cpu_pct, avg_mem_pct, max_mem_pct,
-                       avg_disk_read_kbps, avg_disk_write_kbps,
-                       avg_net_rx_kbps, avg_net_tx_kbps
-                FROM vm_telemetry_hourly
-                WHERE {' AND '.join(clauses)}
-                ORDER BY bucket_utc ASC
-                """,
-                params,
-            )
-            series = cur.fetchall()
+            series = fetch_vm_hourly_rows(vm_id, start, end)
 
         cur.execute("SELECT * FROM ml_anomalies WHERE vm_id = %s ORDER BY anomaly_score DESC LIMIT 20", (vm_id,))
         anomalies = cur.fetchall()

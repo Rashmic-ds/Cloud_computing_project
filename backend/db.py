@@ -1,13 +1,183 @@
-"""MySQL database connection management and schema initialization."""
+"""Database connection management (MySQL local + SQLite/Blob serverless) and schema DDL."""
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
+import gzip
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import tempfile
+import threading
 import pymysql
 from pymysql.cursors import DictCursor
+import requests
 from backend.config import Config
+
+_SQLITE_LOCK = threading.Lock()
+_SQLITE_CORE_PATH = Path(tempfile.gettempdir()) / "cloud_monitor_core.sqlite"
+_SQLITE_HOURLY_RECENT_PATH = Path(tempfile.gettempdir()) / "vm_hourly_recent.sqlite"
+_SHARD_DIR = Path(tempfile.gettempdir()) / "cloud_monitor_shards"
+
+_DATETIME_COLS = {
+    "min_ts", "max_ts", "first_ts", "last_ts", "bucket_utc", "target_utc",
+    "detected_at", "acknowledged_at", "collected_at", "recorded_at",
+    "run_at", "trained_at", "created_at", "updated_at",
+}
+
+
+def _parse_dt(val):
+    if isinstance(val, str) and len(val) == 19 and val[4] == "-" and val[10] == " ":
+        try:
+            return datetime.strptime(val, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return val
+    return val
+
+
+def _ensure_sqlite_core() -> Path:
+    with _SQLITE_LOCK:
+        if not _SQLITE_CORE_PATH.exists():
+            src = Config.SQLITE_CORE_GZ
+            if not src.exists():
+                raise FileNotFoundError(f"Compressed SQLite database not found at {src}")
+            tmp_part = _SQLITE_CORE_PATH.with_suffix(".sqlite.part")
+            with gzip.open(src, "rb") as f_in, open(tmp_part, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.replace(tmp_part, _SQLITE_CORE_PATH)
+    return _SQLITE_CORE_PATH
+
+
+def _sqlite_field(val, *args):
+    try:
+        return args.index(val) + 1
+    except ValueError:
+        return len(args) + 1
+
+
+def _sqlite_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _translate_mysql_to_sqlite(sql: str) -> str:
+    s = sql.strip()
+    s = re.sub(r"\bTRUNCATE\s+TABLE\s+", "DELETE FROM ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bINSERT\s+IGNORE\s+INTO\b", "INSERT OR IGNORE INTO", s, flags=re.IGNORECASE)
+
+    # DATE_FORMAT(DATE_SUB(col, INTERVAL WEEKDAY(col) DAY), 'fmt')
+    def _repl_week(m):
+        col = m.group(1).strip()
+        fmt = m.group(2).replace("%%", "%")
+        return f"strftime('{fmt}', date({col}, '-' || ((cast(strftime('%w', {col}) as integer) + 6) % 7) || ' days'))"
+
+    s = re.sub(
+        r"DATE_FORMAT\s*\(\s*DATE_SUB\s*\(\s*([a-zA-Z0-9_.]+)\s*,\s*INTERVAL\s+WEEKDAY\s*\(\s*[a-zA-Z0-9_.]+\s*\)\s*DAY\s*\)\s*,\s*'([^']+)'\s*\)",
+        _repl_week,
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # DATE_FORMAT(col, 'fmt')
+    def _repl_df(m):
+        col = m.group(1).strip()
+        fmt = m.group(2).replace("%%", "%")
+        return f"strftime('{fmt}', {col})"
+
+    s = re.sub(
+        r"DATE_FORMAT\s*\(\s*([a-zA-Z0-9_.]+)\s*,\s*'([^']+)'\s*\)",
+        _repl_df,
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # ON DUPLICATE KEY UPDATE ... -> ON CONFLICT(mountpoint) DO UPDATE SET ...
+    if "ON DUPLICATE KEY UPDATE" in s.upper():
+        s = re.sub(
+            r"\bON\s+DUPLICATE\s+KEY\s+UPDATE\b",
+            "ON CONFLICT(mountpoint) DO UPDATE SET",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"VALUES\s*\(\s*([a-zA-Z0-9_]+)\s*\)", r"excluded.\1", s, flags=re.IGNORECASE)
+
+    s = s.replace("%s", "?")
+    return s
+
+
+def _normalize_sqlite_params(params):
+    if params is None:
+        return ()
+    out = []
+    for p in params:
+        if isinstance(p, datetime):
+            out.append(p.strftime("%Y-%m-%d %H:%M:%S"))
+        else:
+            out.append(p)
+    return tuple(out)
+
+
+class SQLiteCompatCursor:
+    """Pymysql-DictCursor-compatible wrapper over sqlite3.Cursor."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._cur = conn.cursor()
+        self.rowcount = 0
+        self.description = None
+
+    def execute(self, sql: str, params=None):
+        translated = _translate_mysql_to_sqlite(sql)
+        norm_params = _normalize_sqlite_params(params)
+        self._cur.execute(translated, norm_params)
+        self.rowcount = self._cur.rowcount
+        self.description = self._cur.description
+        return self.rowcount
+
+    def executemany(self, sql: str, seq_of_params):
+        translated = _translate_mysql_to_sqlite(sql)
+        norm_seq = [_normalize_sqlite_params(p) for p in seq_of_params]
+        self._cur.executemany(translated, norm_seq)
+        self.rowcount = self._cur.rowcount
+        return self.rowcount
+
+    def _row_to_dict(self, row):
+        if row is None:
+            return None
+        cols = [d[0] for d in self._cur.description]
+        res = {}
+        for col, val in zip(cols, row):
+            res[col] = _parse_dt(val) if col in _DATETIME_COLS else val
+        return res
+
+    def fetchone(self):
+        return self._row_to_dict(self._cur.fetchone())
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        if not rows or not self._cur.description:
+            return []
+        cols = [d[0] for d in self._cur.description]
+        return [
+            {col: (_parse_dt(val) if col in _DATETIME_COLS else val) for col, val in zip(cols, row)}
+            for row in rows
+        ]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._cur.close()
 
 
 def get_connection(db: str | None = None, local_infile: bool = False, dict_cursor: bool = True):
-    """Create a MySQL connection with optional database selection and local_infile."""
+    """Create a MySQL or SQLite connection depending on Config.DB_BACKEND."""
+    if Config.DB_BACKEND == "sqlite":
+        path = _ensure_sqlite_core()
+        conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
+        conn.create_function("FIELD", -1, _sqlite_field)
+        conn.create_function("NOW", 0, _sqlite_now)
+        return conn
+
     return pymysql.connect(
         host=Config.DB_HOST,
         port=Config.DB_PORT,
@@ -23,15 +193,104 @@ def get_connection(db: str | None = None, local_infile: bool = False, dict_curso
 
 @contextmanager
 def db_cursor(local_infile: bool = False):
-    """Context manager yielding a DictCursor and handling commit/rollback."""
+    """Context manager yielding a DictCursor-compatible cursor and handling commit/rollback."""
     conn = get_connection(local_infile=local_infile)
     try:
-        with conn.cursor() as cur:
-            yield cur, conn
+        if Config.DB_BACKEND == "sqlite":
+            with SQLiteCompatCursor(conn) as cur:
+                yield cur, conn
+        else:
+            with conn.cursor() as cur:
+                yield cur, conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def _ensure_hourly_shard(vm_id: int) -> Path | None:
+    """Ensure the SQLite shard for vm_id // 100 is cached locally, downloading from Blob if configured."""
+    shard_id = int(vm_id) // 100
+    _SHARD_DIR.mkdir(parents=True, exist_ok=True)
+    shard_path = _SHARD_DIR / f"vm_hourly_{shard_id:02d}.sqlite"
+    if shard_path.exists():
+        return shard_path
+    if not Config.BLOB_BASE_URL:
+        return None
+    url = f"{Config.BLOB_BASE_URL}/vm_hourly_{shard_id:02d}.sqlite.gz"
+    resp = requests.get(url, timeout=30)
+    if resp.status_code != 200:
+        return None
+    tmp_part = shard_path.with_suffix(".sqlite.part")
+    data = gzip.decompress(resp.content)
+    with open(tmp_part, "wb") as f:
+        f.write(data)
+    os.replace(tmp_part, shard_path)
+    return shard_path
+
+
+def _ensure_sqlite_hourly_recent() -> Path | None:
+    with _SQLITE_LOCK:
+        if _SQLITE_HOURLY_RECENT_PATH.exists():
+            return _SQLITE_HOURLY_RECENT_PATH
+        data_dir = Config.SQLITE_CORE_GZ.parent
+        parts = sorted(data_dir.glob("vm_hourly_recent.sqlite.gz.part*"))
+        if not parts:
+            single = data_dir / "vm_hourly_recent.sqlite.gz"
+            if single.exists():
+                parts = [single]
+        if not parts:
+            return None
+        tmp_gz = _SQLITE_HOURLY_RECENT_PATH.with_suffix(".sqlite.gz.tmp")
+        tmp_db = _SQLITE_HOURLY_RECENT_PATH.with_suffix(".sqlite.part")
+        with open(tmp_gz, "wb") as out_gz:
+            for p in parts:
+                with open(p, "rb") as f_in:
+                    shutil.copyfileobj(f_in, out_gz)
+        with gzip.open(tmp_gz, "rb") as f_in, open(tmp_db, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        tmp_gz.unlink(missing_ok=True)
+        os.replace(tmp_db, _SQLITE_HOURLY_RECENT_PATH)
+    return _SQLITE_HOURLY_RECENT_PATH
+
+
+def fetch_vm_hourly_rows(vm_id: int, start: str | None = None, end: str | None = None) -> list[dict]:
+    """Fetch hourly telemetry rows for a VM from MySQL or sharded/bundled SQLite."""
+    clauses = ["vm_id = %s"]
+    params: list = [vm_id]
+    if start:
+        clauses.append("bucket_utc >= %s")
+        params.append(start)
+    if end:
+        clauses.append("bucket_utc <= %s")
+        params.append(f"{end} 23:59:59" if len(end) == 10 else end)
+
+    sql = f"""
+        SELECT DATE_FORMAT(bucket_utc, '%%Y-%%m-%%d %%H:00:00') AS bucket,
+               bucket_utc,
+               avg_cpu_pct, max_cpu_pct, avg_mem_pct, max_mem_pct,
+               avg_disk_read_kbps, avg_disk_write_kbps,
+               avg_net_rx_kbps, avg_net_tx_kbps
+        FROM vm_telemetry_hourly
+        WHERE {' AND '.join(clauses)}
+        ORDER BY bucket_utc ASC
+    """
+
+    if Config.DB_BACKEND != "sqlite":
+        with db_cursor() as (cur, _conn):
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+    db_path = _ensure_hourly_shard(vm_id) or _ensure_sqlite_hourly_recent()
+    if not db_path:
+        return []
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
+    try:
+        with SQLiteCompatCursor(conn) as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
     finally:
         conn.close()
 
